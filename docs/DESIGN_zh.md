@@ -29,6 +29,7 @@
 | `on_self_task` | `TaskResult`，记录本地执行结果 |
 | `on_route` | `RouteDecision`，按条件边决定后继是否激活 |
 | `on_negotiation` | `NegotiationSend` 或 `NegotiationStop`，继续当前远端任务或本地停止 |
+| `on_approval` | `ApprovalDecision`，放行门控步骤，或使其失败且不发送 |
 
 `TaskRequest.input` 保存当前任务的输入。`WorkflowInput.upstream_results` 按步骤收集前驱任务结果，并保留来源、任务 ID、输出、接收消息与安全诊断。A2A 消息、任务和产物的元数据分别保留在各自层级。产物存在时从产物提取业务输出，否则使用最终消息。
 
@@ -36,7 +37,7 @@
 
 DAG 根步骤独立启动，已激活的全部前驱产生结果后调度后继。就绪步骤和同一步骤内的子任务可以并行。`AllSuccess` 等待全部成功，`AnySuccess` 在首个子任务成功后取消其他未完成的子任务，`SelfLoop` 使用宿主回调就地执行。
 
-每条非空条件边独立判断，空条件边放行。SDK 等待同一源步骤的全部路由决定后再调度后继。任一判断异常时，该源步骤不派发后继。全部拒绝表示当前分支结束。验证会拒绝循环、重名、无效目标和非法上下文来源等定义问题。
+每条非空条件边独立判断，空条件边放行。SDK 等待同一源步骤的全部路由决定后再调度后继。任一判断异常时，该源步骤不派发后继。全部拒绝表示当前分支结束。声明 `approval` 的步骤就绪后先构建任务请求并交给 `on_approval`，批准后发送同一组请求。拒绝、超时、回调异常或返回类型错误会以 `workflow.approval_rejected`、`workflow.approval_timeout` 或 `workflow.approval_failed` 使步骤失败，步骤内容不发送，后继不调度。验证会拒绝循环、重名、无效目标和非法上下文来源等定义问题。
 
 ## 5. 远端任务与协商
 
@@ -49,6 +50,8 @@ DAG 根步骤独立启动，已激活的全部前驱产生结果后调度后继�
 ## 7. 错误边界
 
 `WorkflowExecutor` 依赖 `WorkflowExecutionClient`，核心处理 `BusinessFailure`、超时、取消和通用任务失败。默认 A2A 客户端将已识别的协议错误映射为 `a2a.<reason>` 并保留结构化详情。自定义客户端可实现 `map_task_failure()`，未提供有效诊断时由核心映射。创建成功的远端任务仍可能在业务执行后失败，SDK 会通过任务状态和 `a2a.task_*` 表达。
+
+运行在验证后失败时，执行器在 `workflow_complete` 之前补偿：按完成顺序的逆序遍历已完成或部分完成的步骤，并发执行其声明的 `compensation` 任务（`TaskPhase.COMPENSATE`），以该步骤自身的任务结果作为历史。补偿尽力而为，失败会被记录且遍历继续。`ExecutionResult.error` 保持原始失败，`compensation_failed` 表示是否有补偿失败。取消不视为失败，不做补偿；补偿期间取消会停止补偿。
 
 ## 8. 资源与认证
 

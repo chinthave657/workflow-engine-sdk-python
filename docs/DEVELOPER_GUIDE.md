@@ -57,6 +57,25 @@ Task(agent="domain-b", input=BusinessInput.from_data({"circuit_id": "C-1"}))
 
 When omitted, the task description becomes the text input.
 
+### Approval gates and compensation
+
+A step can be held for a decision, and can declare how to undo its effects:
+
+```python
+{
+    "name": "apply-change",
+    "layer": 1,
+    "subtasks": [{"agent": "core-network", "skill": "apply", "description": "apply change"}],
+    "approval": {"reason": "changes live configuration", "timeout_seconds": 900},
+    "compensation": [{"agent": "core-network", "skill": "restore", "description": "restore previous configuration"}],
+    "next": [{"step": "verify", "condition": ""}],
+}
+```
+
+`approval` is `true` or an object with optional `reason` and `timeout_seconds`. Before any subtask of a gated step is sent, the engine calls `on_approval`. Only an approval releases the step. A rejection, a timeout, an error, or a missing handler fails the step, and none of its subtasks is sent.
+
+`compensation` lists tasks with the same fields as `subtasks`. If the run fails, the engine compensates every step that completed, or completed in part, and declares compensation, newest step first. Compensation tasks go through `on_task` or, in a `SelfLoop` step, `on_self_task`, with `request.phase == TaskPhase.COMPENSATE` and the step's own task results in `request.workflow_input`. Compensation is best effort: a failed compensation task does not stop the others, and the original failure stays the run's error. A cancelled run is not compensated.
+
 ## 3. Implement callbacks
 
 ### `on_task(request) -> MessageContent`
@@ -191,6 +210,22 @@ return NegotiationReply.stop("negotiation.rejected", "Host rejected the proposal
 
 If the remote task already exists, a local stop, timeout, cancellation, or invalid negotiation response triggers a bounded best-effort A2A task cancellation. This cleanup does not manufacture an A2A-T Reject or Abort and never replaces the original workflow failure.
 
+### `on_approval(request) -> ApprovalDecision`
+
+Called once for each step that declares `approval`, before any of its subtasks is sent. `request.tasks` holds the exact `TaskRequest` objects the engine sends if the step is approved, with the same task IDs, inputs, and upstream history.
+
+```python
+async def on_approval(self, request):
+    ticket = await change_board.review(request.step_name, request.reason, request.tasks)
+    if ticket.approved:
+        return ApprovalDecision.approve(ticket.approver, ticket.comment)
+    return ApprovalDecision.reject(ticket.approver, ticket.comment)
+```
+
+Every decision names its approver. The wait is bounded by the step's `timeout_seconds`, or by the client's callback timeout when the step sets none. The default implementation raises, so a workflow with approval gates fails closed until the host implements this callback.
+
+`ExecutionResult.approvals` records each decision. `ExecutionResult.compensations` records each compensation task, and `ExecutionResult.compensation_failed` is true when any of them failed.
+
 ## 4. Execute
 
 Low-level execution keeps transport ownership explicit:
@@ -242,9 +277,13 @@ Executor: `step_start`, `step_complete`, `task_request`, `task_response`, `task_
 
 Remote interaction: `agent_request`, `agent_response`, `agent_status_update`, `agent_artifact_update`, `agent_message_event`, `negotiation_request`, `negotiation_resolved`, `negotiation_failed`.
 
+Approval and compensation: `approval_request`, `approval_resolved`, `compensation_start`, `compensation_task`, `compensation_complete`. `approval_request` lists the step's `agent`, `skill`, and `task_id` values. `approval_resolved` carries `approved`, `approver`, `reason`, and `error_code`. Compensation events are emitted only after a failure and before `workflow_complete`.
+
 Every executor event contains `execution_id`. A `route_decision` event contains source `step`, target `next`, original `condition`, `conditional`, `allowed`, and `reason`.
 
 ## 6. Authorization-T and Notification-T
+
+Step approval (`on_approval`) is a local decision taken before a step is sent and sends no protocol message. When the decision belongs to a remote authority, the host can send Authorization-T from `on_approval` with its own `ExtensionSender` and return the outcome as an `ApprovalDecision`.
 
 Generate and validate content in host code. `A2atMessages.from_generated` keeps the SDK metadata and activates the generated extension, so the target AgentCard must declare that same URI.
 

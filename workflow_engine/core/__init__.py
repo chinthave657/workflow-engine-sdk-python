@@ -18,7 +18,8 @@
 
 from workflow_engine.core.models import (
     Workflow, WorkflowStep, Task, JumpCondition,
-    StepType, TaskStatus, ExecutionResult, BusinessFailure, BusinessInput,
+    StepType, TaskStatus, TaskPhase, ExecutionResult, BusinessFailure, BusinessInput,
+    ApprovalPolicy, ApprovalRequest, ApprovalDecision,
     MessageContent, ReceivedArtifact, ReceivedMessage, A2AStreamEvent, SendMessageResult,
     TaskRequest, TaskResult, TaskExecutionResult, UpstreamStepResult,
     WorkflowInput, RouteRequest, RouteDecision, NegotiationRequest,
@@ -31,7 +32,8 @@ from workflow_engine.core.workflow_validator import validate_workflow, find_work
 
 __all__ = [
     "Workflow", "WorkflowStep", "Task", "JumpCondition",
-    "StepType", "TaskStatus", "ExecutionResult", "BusinessFailure", "BusinessInput",
+    "StepType", "TaskStatus", "TaskPhase", "ExecutionResult", "BusinessFailure", "BusinessInput",
+    "ApprovalPolicy", "ApprovalRequest", "ApprovalDecision",
     "MessageContent", "ReceivedArtifact", "ReceivedMessage", "A2AStreamEvent", "SendMessageResult",
     "TaskRequest", "TaskResult", "TaskExecutionResult", "UpstreamStepResult",
     "WorkflowInput", "RouteRequest", "RouteDecision", "NegotiationRequest",

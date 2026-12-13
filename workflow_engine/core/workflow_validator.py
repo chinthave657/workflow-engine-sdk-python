@@ -7,7 +7,7 @@
 
 from collections import deque
 
-from workflow_engine.core.models import Workflow
+from workflow_engine.core.models import ApprovalPolicy, Workflow
 
 
 TERMINAL_TARGETS = frozenset({"end", "retry", "endNode"})
@@ -44,6 +44,14 @@ def find_workflow_errors(workflow: Workflow) -> list[str]:
                 errors.append(f"step '{step.name}' has a null subtask")
             elif not task.agent or not task.agent.strip():
                 errors.append(f"step '{step.name}' has a subtask with blank agent")
+        for task in getattr(step, "compensation", None) or []:
+            if task is None:
+                errors.append(f"step '{step.name}' has a null compensation task")
+            elif not task.agent or not task.agent.strip():
+                errors.append(f"step '{step.name}' has a compensation task with blank agent")
+        approval = getattr(step, "approval", None)
+        if approval is not None and not isinstance(approval, ApprovalPolicy):
+            errors.append(f"step '{step.name}' approval must be an ApprovalPolicy")
 
     graph: dict[str, list[str]] = {name: [] for name in steps}
     indegree: dict[str, int] = {name: 0 for name in steps}

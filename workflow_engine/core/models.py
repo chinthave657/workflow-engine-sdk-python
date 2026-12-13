@@ -64,6 +64,64 @@ class TaskStatus(Enum):
     CANCELLED = "cancelled"
 
 
+class TaskPhase(Enum):
+    """Why a task request is dispatched.
+
+    ``EXECUTE`` is the forward work declared in ``WorkflowStep.subtasks``. ``COMPENSATE`` is a
+    task from ``WorkflowStep.compensation`` that the executor dispatches after the run has
+    failed, to undo the effects of a step that had already completed.
+    """
+
+    EXECUTE = "execute"
+    COMPENSATE = "compensate"
+
+
+def _positive_seconds(value: Any, field_name: str) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f"{field_name} must be a positive number of seconds")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class ApprovalPolicy:
+    """Declares that a step must be approved before any of its subtasks is dispatched.
+
+    ``reason`` tells the approver why the gate exists (for example "changes live routing").
+    ``timeout_seconds`` bounds how long the executor waits for ``ControlPoint.on_approval``;
+    when it is omitted the client's callback timeout applies. A gate that is not resolved in
+    time fails closed.
+    """
+
+    reason: str = ""
+    timeout_seconds: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "reason", (self.reason or "").strip())
+        object.__setattr__(
+            self, "timeout_seconds",
+            _positive_seconds(self.timeout_seconds, "approval timeout_seconds"),
+        )
+
+    @classmethod
+    def from_value(cls, value: Any) -> Optional["ApprovalPolicy"]:
+        """Parse the PSOP ``approval`` field: ``true``, ``false``/absent, or an object."""
+        if value is None or value is False:
+            return None
+        if value is True:
+            return cls()
+        if isinstance(value, Mapping):
+            unknown = set(value) - {"reason", "timeout_seconds"}
+            if unknown:
+                raise ValueError(f"approval has unknown fields {sorted(unknown)}")
+            reason = value.get("reason", "")
+            if reason is not None and not isinstance(reason, str):
+                raise ValueError("approval reason must be a string")
+            return cls(reason=reason or "", timeout_seconds=value.get("timeout_seconds"))
+        raise ValueError("approval must be a boolean or an object")
+
+
 @dataclass(frozen=True)
 class BusinessInput:
     """Current task business input. Exactly one of ``text`` and ``data`` is present."""
@@ -258,6 +316,11 @@ class WorkflowStep:
     layer: int = 0
     context_from: Optional[list[str]] = None
     step_type: StepType = StepType.ALL_SUCCESS
+    #: When set, ``ControlPoint.on_approval`` must approve the step before it is dispatched.
+    approval: Optional[ApprovalPolicy] = None
+    #: Tasks that undo this step's effects. They run only if the workflow fails after this
+    #: step completed (or partly completed); see ``WorkflowExecutor``.
+    compensation: list[Task] = field(default_factory=list)
 
 
 @dataclass
@@ -277,27 +340,10 @@ class Workflow:
     def from_dict(cls, data: Mapping[str, Any]) -> "Workflow":
         steps = []
         for raw_step in data.get("steps", []):
-            subtasks = []
-            for raw_task in raw_step.get("subtasks") or []:
-                raw_input = raw_task.get("input")
-                business_input = None
-                if isinstance(raw_input, Mapping):
-                    if len(raw_input) != 1 or ("text" in raw_input) == ("data" in raw_input):
-                        raise ValueError("subtask input must contain exactly one of text or data")
-                    if "text" in raw_input:
-                        business_input = BusinessInput.from_text(raw_input["text"])
-                    else:
-                        business_input = BusinessInput.from_data(raw_input["data"])
-                elif isinstance(raw_input, str):
-                    business_input = BusinessInput.from_text(raw_input)
-                elif raw_input is not None:
-                    raise ValueError("subtask input must be an object with text or data")
-                subtasks.append(Task(
-                    agent=raw_task.get("agent", ""),
-                    skill=raw_task.get("skill", ""),
-                    description=raw_task.get("description", ""),
-                    input=business_input,
-                ))
+            subtasks = [cls._task_from_dict(raw_task) for raw_task in raw_step.get("subtasks") or []]
+            compensation = [
+                cls._task_from_dict(raw_task) for raw_task in raw_step.get("compensation") or []
+            ]
             next_edges = [
                 JumpCondition(step=edge.get("step", ""), condition=edge.get("condition", ""))
                 for edge in (raw_step.get("next") or [])
@@ -312,6 +358,8 @@ class Workflow:
                 layer=raw_step.get("layer", 0),
                 context_from=context_from,
                 step_type=StepType.from_value(raw_step.get("step_type", raw_step.get("type"))),
+                approval=ApprovalPolicy.from_value(raw_step.get("approval")),
+                compensation=compensation,
             ))
         host = data.get("workflow_host")
         if host is not None and not isinstance(host, str):
@@ -321,6 +369,28 @@ class Workflow:
             description=data.get("description", ""), steps=steps, revision=data.get("revision"),
             reporting_source=data.get("execution_reporting_source"),
             workflow_host=host,
+        )
+
+    @staticmethod
+    def _task_from_dict(raw_task: Mapping[str, Any]) -> Task:
+        raw_input = raw_task.get("input")
+        business_input = None
+        if isinstance(raw_input, Mapping):
+            if len(raw_input) != 1 or ("text" in raw_input) == ("data" in raw_input):
+                raise ValueError("subtask input must contain exactly one of text or data")
+            if "text" in raw_input:
+                business_input = BusinessInput.from_text(raw_input["text"])
+            else:
+                business_input = BusinessInput.from_data(raw_input["data"])
+        elif isinstance(raw_input, str):
+            business_input = BusinessInput.from_text(raw_input)
+        elif raw_input is not None:
+            raise ValueError("subtask input must be an object with text or data")
+        return Task(
+            agent=raw_task.get("agent", ""),
+            skill=raw_task.get("skill", ""),
+            description=raw_task.get("description", ""),
+            input=business_input,
         )
 
     def declared_host(self) -> str | None:
@@ -412,6 +482,8 @@ class TaskRequest:
     step_name: str
     workflow_input: WorkflowInput = field(default_factory=WorkflowInput)
     language: str = "zh"
+    #: ``COMPENSATE`` when the executor is undoing a completed step after the run failed.
+    phase: TaskPhase = TaskPhase.EXECUTE
 
 
 @dataclass(frozen=True)
@@ -517,6 +589,58 @@ class RouteDecision:
         return cls(False, reason or "")
 
 
+@dataclass(frozen=True)
+class ApprovalRequest:
+    """One approval decision for a gated step, asked before any of its subtasks is sent.
+
+    ``tasks`` holds the exact requests the executor will dispatch if the step is approved, so
+    the approver sees the agents, skills, instructions and inputs that are about to run.
+    ``workflow_input`` is the same upstream history those requests carry.
+    """
+
+    execution_id: str
+    step_name: str
+    reason: str
+    tasks: tuple[TaskRequest, ...]
+    workflow_input: WorkflowInput = field(default_factory=WorkflowInput)
+
+    def __post_init__(self) -> None:
+        for name, value in (("execution_id", self.execution_id), ("step_name", self.step_name)):
+            if not value or not value.strip():
+                raise ValueError(f"{name} must not be blank")
+        object.__setattr__(self, "reason", self.reason or "")
+        object.__setattr__(self, "tasks", tuple(self.tasks or ()))
+
+
+@dataclass(frozen=True)
+class ApprovalDecision:
+    """The answer to an :class:`ApprovalRequest`.
+
+    ``approver`` identifies who or what decided (a person, or a named automated policy) so the
+    decision can be audited. It is required for both outcomes.
+    """
+
+    approved: bool
+    approver: str
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.approved, bool):
+            raise TypeError("approved must be a bool")
+        if not self.approver or not self.approver.strip():
+            raise ValueError("approver must not be blank")
+        object.__setattr__(self, "approver", self.approver.strip())
+        object.__setattr__(self, "reason", self.reason or "")
+
+    @classmethod
+    def approve(cls, approver: str, reason: str = "") -> "ApprovalDecision":
+        return cls(True, approver, reason)
+
+    @classmethod
+    def reject(cls, approver: str, reason: str = "") -> "ApprovalDecision":
+        return cls(False, approver, reason)
+
+
 class NegotiationReply:
     @classmethod
     def send(cls, content: MessageContent) -> "NegotiationSend":
@@ -583,3 +707,10 @@ class ExecutionResult:
     history: list[Mapping[str, Any]] = field(default_factory=list)
     step_outputs: dict[str, Mapping[str, Any]] = field(default_factory=dict)
     error: Optional[str] = None
+    #: One record per approval gate that was resolved or failed, in decision order.
+    approvals: list[Mapping[str, Any]] = field(default_factory=list)
+    #: One record per compensation task, in the order the executor ran them.
+    compensations: list[Mapping[str, Any]] = field(default_factory=list)
+    #: True when at least one compensation task did not succeed. ``error`` still reports the
+    #: original failure that triggered compensation.
+    compensation_failed: bool = False

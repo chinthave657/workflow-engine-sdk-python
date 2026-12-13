@@ -21,8 +21,8 @@ from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional
 
 from workflow_engine.core.models import (
-    MessageContent, NegotiationReply, NegotiationRequest, RouteDecision,
-    RouteRequest, TaskRequest, TaskResult,
+    ApprovalDecision, ApprovalRequest, MessageContent, NegotiationReply, NegotiationRequest,
+    RouteDecision, RouteRequest, TaskRequest, TaskResult,
 )
 
 
@@ -34,7 +34,9 @@ class EventType:
 
     These constants cover every event emitted across the three layers:
     lifecycle (``START``/``COMPLETE``/``ERROR``/``CLOSE`` from the runner),
-    step/task execution (``STEP_*``/``TASK_*`` from the executor), agent
+    step/task execution (``STEP_*``/``TASK_*`` from the executor), step
+    approval gates and compensation (``APPROVAL_*``/``COMPENSATION_*`` from
+    the executor), agent
     traffic (``AGENT_*`` from the engine client), and the A2A-T extension
     handlers (``NEGOTIATION_*``/``AUTHORIZATION_*``/``NOTIFICATION``).
     The executor also emits ``WORKFLOW_COMPLETE`` just before the runner
@@ -53,6 +55,13 @@ class EventType:
     TASK_STATUS_CHANGED = "task_status_changed"
     ROUTE_DECISION = "route_decision"
     WORKFLOW_COMPLETE = "workflow_complete"
+    # Step approval gates (WorkflowExecutor, before a gated step dispatches)
+    APPROVAL_REQUEST = "approval_request"
+    APPROVAL_RESOLVED = "approval_resolved"
+    # Compensation after a failed run (WorkflowExecutor, before WORKFLOW_COMPLETE)
+    COMPENSATION_START = "compensation_start"
+    COMPENSATION_TASK = "compensation_task"
+    COMPENSATION_COMPLETE = "compensation_complete"
     # Agent traffic (WorkflowEngineClient)
     AGENT_REQUEST = "agent_request"
     AGENT_RESPONSE = "agent_response"
@@ -93,6 +102,14 @@ class ControlPoint(ABC):
         """Return final Negotiation-T content or explicitly stop local execution."""
         raise NotImplementedError("on_negotiation handler is required")
 
+    async def on_approval(self, request: ApprovalRequest) -> ApprovalDecision:
+        """Approve or reject a step that declares ``approval``, before anything is sent.
+
+        Called only for gated steps. A missing handler, an exception, a wrong return type or
+        a timeout fails the step closed: no subtask of an unapproved step is dispatched.
+        """
+        raise NotImplementedError(f"on_approval handler is required for {request.step_name}")
+
 
 class NegotiationStrategy(ABC):
     """Optional strategy object for the negotiation business decision."""
@@ -103,7 +120,7 @@ class NegotiationStrategy(ABC):
 
 
 class DefaultControlPoint(ControlPoint):
-    """No implicit task success, route selection, or negotiation consent."""
+    """No implicit task success, route selection, negotiation consent, or step approval."""
 
     def __init__(self, negotiation_strategy: Optional["NegotiationStrategy"] = None):
         self._negotiation_strategy = negotiation_strategy

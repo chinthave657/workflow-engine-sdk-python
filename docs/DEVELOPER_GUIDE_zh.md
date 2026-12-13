@@ -27,6 +27,8 @@ python scripts/check_distribution.py dist
 
 `context_from` 省略时读取直接前驱，`["*"]` 读取所有祖先，空列表不传上游结果。也可指定需要的祖先步骤名称。
 
+步骤可声明 `approval` 和 `compensation`。`approval` 为 `true` 或包含可选 `reason`、`timeout_seconds` 的对象。门控步骤的任何子任务发出前，SDK 调用 `on_approval`，只有批准才放行。拒绝、超时、回调异常或未实现回调都会使该步骤失败，且不发送任何子任务。`compensation` 列出补偿任务，字段与 `subtasks` 相同。运行失败时，SDK 按完成顺序的逆序，为已完成或部分完成且声明了补偿的步骤执行补偿任务。补偿任务经 `on_task`（`SelfLoop` 步骤为 `on_self_task`）处理，`request.phase` 为 `TaskPhase.COMPENSATE`，`request.workflow_input` 携带该步骤自身的任务结果。补偿尽力而为，单个补偿失败不影响其余补偿，运行错误仍为原始失败。被取消的运行不做补偿。示例见[英文开发指南](DEVELOPER_GUIDE.md#approval-gates-and-compensation)。
+
 ## 3. 实现业务回调
 
 | 回调 | 宿主职责 |
@@ -35,6 +37,7 @@ python scripts/check_distribution.py dist
 | `on_self_task(TaskRequest)` | 执行本地任务或汇总上游 `outputs`，返回 `TaskResult`。 |
 | `on_route(RouteRequest)` | 为每条非空条件边返回 `RouteDecision.allow()` 或 `RouteDecision.deny()`。空条件边直接放行。 |
 | `on_negotiation(NegotiationRequest)` | 基于先前请求及远端证据返回 `NegotiationReply.send()` 或 `NegotiationReply.stop()`。 |
+| `on_approval(ApprovalRequest)` | 审阅 `request.tasks`（即批准后将发送的请求），返回带审批人的 `ApprovalDecision.approve()` 或 `ApprovalDecision.reject()`。默认实现抛出异常，门控步骤因此默认失败。 |
 
 当前任务输入位于 `request.input`。`request.workflow_input.upstream_results` 按步骤组织上游任务及其输出、状态和诊断。Task-T 与 Negotiation-T 的模板、内容生成、语义校验和所需的 LLM 由宿主通过 `a2a-t-sdk` 管理。需要接入生成或语义验证时，构造 `A2ATClient` 并传入实际配置文件路径。
 
@@ -48,11 +51,11 @@ python scripts/check_distribution.py dist
 
 ## 5. 读取事件和结果
 
-运行事件封装为 `type`、`data`、`timestamp`。`start.data.execution_id` 可关联同一运行内的步骤、节点和上报。`task_response` 记录节点状态、业务输出及错误，`step_complete` 和 `workflow_complete` 表示步骤与工作流阶段结束。`complete` 或携带 `history` 的 `error` 提供执行历史，最后收到 `close`。如需在应用层筛选或转换事件，可传入 `on_event`。
+运行事件封装为 `type`、`data`、`timestamp`。`start.data.execution_id` 可关联同一运行内的步骤、节点和上报。`task_response` 记录节点状态、业务输出及错误，`step_complete` 和 `workflow_complete` 表示步骤与工作流阶段结束。`complete` 或携带 `history` 的 `error` 提供执行历史，最后收到 `close`。如需在应用层筛选或转换事件，可传入 `on_event`。审批产生 `approval_request` 和 `approval_resolved`，补偿产生 `compensation_start`、`compensation_task` 和 `compensation_complete`，补偿事件只在失败后、`workflow_complete` 之前出现。`ExecutionResult` 的 `approvals`、`compensations` 和 `compensation_failed` 记录审批决定和补偿结果。
 
 ## 6. 独立的授权和订阅
 
-Authorization-T 和 Notification-T 使用各自的 `A2ATransport` 与 `ExtensionSender`。授权是一次性操作，`send_authorization()` 等待远端任务终态。通知使用 `open_notification()` 返回的长连接句柄，`acknowledgement` 表示订阅结果，`completion` 表示流结束。SSE 心跳与单条通知属于独立订阅，宿主可在取消或停机时调用 `close()`。示例和 ACK、空闲超时说明见[英文开发指南](DEVELOPER_GUIDE.md#6-authorization-t-and-notification-t)。
+步骤审批 `on_approval` 是发送步骤前的本地决定，本身不发送协议消息。需要远端授权方决定时，宿主可在 `on_approval` 中用自己的 `ExtensionSender` 发送 Authorization-T，再以 `ApprovalDecision` 返回结果。Authorization-T 和 Notification-T 使用各自的 `A2ATransport` 与 `ExtensionSender`。授权是一次性操作，`send_authorization()` 等待远端任务终态。通知使用 `open_notification()` 返回的长连接句柄，`acknowledgement` 表示订阅结果，`completion` 表示流结束。SSE 心跳与单条通知属于独立订阅，宿主可在取消或停机时调用 `close()`。示例和 ACK、空闲超时说明见[英文开发指南](DEVELOPER_GUIDE.md#6-authorization-t-and-notification-t)。
 
 ## 7. 读取和管理远端任务
 

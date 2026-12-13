@@ -53,7 +53,7 @@ which structured output keys can be sent. The center owns storage and replay.
 
 ## 3. Business callback contract
 
-`ControlPoint` has four callbacks:
+`ControlPoint` has five callbacks:
 
 | Callback | Input | Output | Engine action |
 |---|---|---|---|
@@ -61,8 +61,9 @@ which structured output keys can be sent. The center owns storage and replay.
 | `on_self_task` | `TaskRequest` | `TaskResult` | records local outputs; no A2A send |
 | `on_route` | one `RouteRequest` | `RouteDecision` | activates or suppresses that edge |
 | `on_negotiation` | `NegotiationRequest` | `NegotiationSend` or `NegotiationStop` | continues the same remote task or stops locally |
+| `on_approval` | `ApprovalRequest` | `ApprovalDecision` | sends a gated step, or fails it without sending |
 
-No callback receives a transport client. The engine never treats missing handlers as success, route selection, or negotiation consent.
+No callback receives a transport client. The engine never treats missing handlers as success, route selection, negotiation consent, or approval.
 
 ## 4. Data flow
 
@@ -99,6 +100,8 @@ Outgoing edges are evaluated as a set:
 - one route callback failure suppresses every successor of that source and fails execution;
 - all denied edges end that branch successfully.
 
+A step that declares `approval` is held after it becomes ready. The engine builds the step's task requests, passes them to `on_approval`, and sends those same requests only after an approval. Rejection, timeout, a callback error, or a wrong return type fails the step closed with `workflow.approval_rejected`, `workflow.approval_timeout`, or `workflow.approval_failed`; nothing from the step is sent and no successor is scheduled.
+
 Graph validation rejects blank or duplicate step names, reserved terminal names, missing or duplicate edge targets, cycles, invalid roots, invalid `context_from` entries, and combining `"*"` with named context sources.
 
 ## 6. Task and negotiation lifecycle
@@ -120,6 +123,8 @@ These operations must use channel instances independent from workflow task traff
 The current A2A SDK parses official REST/JSON-RPC/gRPC error structures into `A2AError` subclasses. `WorkflowEngineClient` maps them to stable `a2a.<reason>` codes and preserves safe protocol facts. The executor's default mapping handles business failures, timeouts, cancellation, and generic workflow errors. A remote task that was created successfully but later failed remains an HTTP-successful interaction; its failed, rejected, or canceled task state is exposed through stable `a2a.task_*` failure semantics.
 
 Custom execution clients can implement `map_task_failure(error) -> TaskResult | None` to project their protocol errors into task history. The implementation returns a failed `TaskResult` with safe diagnostics for errors it handles. The executor gives `BusinessFailure` precedence and applies its default mapping when the method is absent, returns `None`, or fails to produce valid diagnostics.
+
+When a run fails after validation, the executor compensates before `workflow_complete`. It walks the steps that completed, or completed in part, in reverse order of completion and runs each one's declared `compensation` tasks concurrently, as `TaskRequest.phase == TaskPhase.COMPENSATE`, with the step's own task results as history. Compensation is best effort: a failed compensation task is recorded and the walk continues. The original failure remains `ExecutionResult.error`; `ExecutionResult.compensation_failed` reports whether every compensation task succeeded. Cancellation is not a failure and is never compensated; a run cancelled during compensation stops compensating.
 
 Host code may raise `BusinessFailure(code, message, details)` for explicitly safe diagnostics. Generic exceptions use the stable `workflow.execution_failed` code and preserve their message so integration errors remain actionable; credential and provider integrations remain responsible for supplying redacted exception text.
 

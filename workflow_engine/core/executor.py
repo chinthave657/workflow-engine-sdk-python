@@ -16,13 +16,15 @@ from typing import Any, Dict, Optional, Protocol
 
 from loguru import logger
 
+from workflow_engine._sensitive_data import redact
 from workflow_engine.control.control_points import ControlPoint, EventCallback, EventType
 from workflow_engine.core.context_builder import ContextBuilder
 from workflow_engine.core.failure_mapping import failure_to_task_result
 from workflow_engine.core.models import (
-    BusinessInput, ExecutionResult, MessageContent, RouteDecision, RouteRequest,
-    SendMessageResult, StepType, Task, TaskExecutionResult, TaskRequest, TaskResult,
-    TaskStatus, Workflow, WorkflowInput, WorkflowStep,
+    ApprovalDecision, ApprovalRequest, BusinessInput, ExecutionResult, MessageContent,
+    RouteDecision, RouteRequest, SendMessageResult, StepType, Task, TaskExecutionResult,
+    TaskPhase, TaskRequest, TaskResult, TaskStatus, UpstreamStepResult, Workflow,
+    WorkflowInput, WorkflowStep,
 )
 from workflow_engine.core.workflow_validator import TERMINAL_TARGETS, validate_workflow
 
@@ -50,6 +52,15 @@ class WorkflowExecutor:
     A client may implement ``map_task_failure(error)`` to return a failed
     ``TaskResult`` for its protocol errors. Return ``None`` for errors the
     client does not recognize so the executor can apply its standard mapping.
+
+    A step that declares ``approval`` is held until ``ControlPoint.on_approval`` approves it;
+    anything other than an approval fails the step closed and none of its subtasks is sent.
+
+    When a run fails after validation, the executor compensates: for every step that had
+    completed, or partly completed, and declares ``compensation`` tasks, it dispatches those
+    tasks with ``TaskRequest.phase == TaskPhase.COMPENSATE``, newest step first. Compensation
+    is best-effort; its results are recorded on the ``ExecutionResult`` and never replace the
+    original failure. A cancelled run is not compensated.
     """
 
     def __init__(
@@ -74,6 +85,12 @@ class WorkflowExecutor:
         self.step_outputs: Dict[str, Dict[str, Any]] = {}
         self.step_execution_results: Dict[str, list[TaskExecutionResult]] = {}
         self.execution_history: list[Dict[str, Any]] = []
+        self.approval_records: list[Dict[str, Any]] = []
+        self.compensation_records: list[Dict[str, Any]] = []
+        # Steps whose effects may need undoing, in the order they finished: every step that
+        # succeeded, and every failed step in which at least one subtask succeeded.
+        self._compensable_steps: list[str] = []
+        self._step_failures: Dict[str, str] = {}
         self._started = False
 
     def _emit_event(self, event_type: str, data: Dict[str, Any]) -> None:
@@ -143,7 +160,9 @@ class WorkflowExecutor:
                         raise result
                     success, next_indices = result
                     if not success:
-                        failure = "Step execution failed"
+                        failure = self._step_failures.get(
+                            self.workflow.steps[index].name, "Step execution failed",
+                        )
                         break
                     for target in reversed(next_indices):
                         activated.add(target)
@@ -157,12 +176,20 @@ class WorkflowExecutor:
             logger.opt(exception=True).error(f"[Executor] DAG traversal error: {failure}")
             self._emit_event(EventType.ERROR, {"error": failure})
 
+        if failure is not None:
+            await self._compensate()
+
         self._emit_event(EventType.WORKFLOW_COMPLETE, {"success": failure is None})
         return ExecutionResult(
             success=failure is None,
             history=list(self.execution_history),
             step_outputs=dict(self.step_outputs),
             error=failure,
+            approvals=list(self.approval_records),
+            compensations=list(self.compensation_records),
+            compensation_failed=any(
+                record["status"] != TaskStatus.SUCCESS.value for record in self.compensation_records
+            ),
         )
 
     def _collect_ready(self, pending, activated, executed):
@@ -189,9 +216,23 @@ class WorkflowExecutor:
     async def _execute_step(self, index: int) -> tuple[bool, list[int]]:
         step = self.workflow.steps[index]
         self._emit_event(EventType.STEP_START, {"step": step.name})
-        results, task_results, success = await self._execute_subtasks(step)
+        workflow_input = self.context_builder.build_workflow_input(
+            step, self.step_execution_results
+        )
+        if step.approval is not None:
+            refusal = await self._resolve_approval(step, workflow_input)
+            if refusal is not None:
+                code, message = refusal
+                self._step_failures[step.name] = message
+                self._emit_event(EventType.ERROR, {
+                    "step": step.name, "results": {}, "error": message, "error_code": code,
+                })
+                return False, []
+        results, task_results, success = await self._execute_subtasks(step, workflow_input)
         self.step_outputs[step.name] = results
         self.step_execution_results[step.name] = task_results
+        if success or any(item.status == TaskStatus.SUCCESS for item in task_results):
+            self._compensable_steps.append(step.name)
         if not success:
             self._emit_event(EventType.ERROR, {
                 "step": step.name, "results": results,
@@ -216,12 +257,68 @@ class WorkflowExecutor:
             workflow_input=workflow_input,
         )
 
-    async def _execute_subtasks(
-        self, step: WorkflowStep,
-    ) -> tuple[Dict[str, Any], list[TaskExecutionResult], bool]:
-        workflow_input = self.context_builder.build_workflow_input(
-            step, self.step_execution_results
+    async def _resolve_approval(
+        self, step: WorkflowStep, workflow_input: WorkflowInput,
+    ) -> Optional[tuple[str, str]]:
+        """Ask ``on_approval`` about a gated step. Return ``None`` when approved, else a failure.
+
+        The requests shown to the approver are the ones dispatched on approval: the same
+        logical task IDs, inputs and upstream history.
+        """
+        policy = step.approval
+        tasks = tuple(
+            self._build_request(step, task, index, workflow_input)
+            for index, task in enumerate(step.subtasks)
         )
+        request = ApprovalRequest(
+            execution_id=self.execution_id, step_name=step.name, reason=policy.reason,
+            tasks=tasks, workflow_input=workflow_input,
+        )
+        self._emit_event(EventType.APPROVAL_REQUEST, {
+            "step": step.name, "reason": policy.reason,
+            "tasks": [
+                {"agent": item.agent_name, "skill": item.skill, "task_id": item.task_id}
+                for item in tasks
+            ],
+        })
+        timeout = policy.timeout_seconds or self.engine_client.callback_timeout_seconds
+        decision: Optional[ApprovalDecision] = None
+        try:
+            decision = await asyncio.wait_for(self.control_point.on_approval(request), timeout=timeout)
+            if not isinstance(decision, ApprovalDecision):
+                raise TypeError("on_approval must return ApprovalDecision")
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError:
+            decision = None
+            code, message = "workflow.approval_timeout", f"Approval for step '{step.name}' timed out"
+        except Exception as exc:
+            decision = None
+            detail = redact(str(exc)) or type(exc).__name__
+            code, message = "workflow.approval_failed", f"Approval for step '{step.name}' failed: {detail}"
+        else:
+            if decision.approved:
+                code, message = "", ""
+            else:
+                code = "workflow.approval_rejected"
+                message = f"Approval for step '{step.name}' was rejected by {decision.approver}"
+                if decision.reason:
+                    message += f": {decision.reason}"
+
+        record = {
+            "step": step.name,
+            "approved": bool(decision is not None and decision.approved),
+            "approver": decision.approver if decision is not None else "",
+            "reason": decision.reason if decision is not None else "",
+            "error_code": code,
+        }
+        self.approval_records.append(record)
+        self._emit_event(EventType.APPROVAL_RESOLVED, dict(record))
+        return None if record["approved"] else (code, message)
+
+    async def _execute_subtasks(
+        self, step: WorkflowStep, workflow_input: WorkflowInput,
+    ) -> tuple[Dict[str, Any], list[TaskExecutionResult], bool]:
         coroutines = [
             self._execute_single(step, task, index, workflow_input)
             for index, task in enumerate(step.subtasks)
@@ -260,27 +357,7 @@ class WorkflowExecutor:
             "subtask_index": index, "task_id": request.task_id,
         })
         try:
-            if step.step_type == StepType.SELF_LOOP:
-                result = await asyncio.wait_for(
-                    self.control_point.on_self_task(request),
-                    timeout=self.engine_client.callback_timeout_seconds,
-                )
-            else:
-                async def prepare_and_dispatch() -> SendMessageResult:
-                    content = await self.control_point.on_task(request)
-                    if not isinstance(content, MessageContent):
-                        raise TypeError("on_task must return MessageContent")
-                    return await self.engine_client.dispatch(
-                        request, content, self.control_point
-                    )
-
-                sent = await asyncio.wait_for(
-                    prepare_and_dispatch(),
-                    timeout=self.engine_client.callback_timeout_seconds,
-                )
-                result = self._protocol_result(sent)
-            if not isinstance(result, TaskResult):
-                raise TypeError("on_self_task must return TaskResult")
+            result = await self._run_request(step, request)
         except asyncio.CancelledError:
             # A started task that is cancelled still owes its terminal events, so that no task
             # is ever left without an end. It produced no result, so it takes no place in the
@@ -308,6 +385,90 @@ class WorkflowExecutor:
         self._emit_event(EventType.TASK_STATUS_CHANGED, self._task_status(step, index, task, request))
         self._emit_event(EventType.TASK_RESPONSE, history)
         return task.description, index, execution_result
+
+    async def _run_request(self, step: WorkflowStep, request: TaskRequest) -> TaskResult:
+        """Run one request locally (``SelfLoop``) or prepare and dispatch it to its agent."""
+        if step.step_type == StepType.SELF_LOOP:
+            result = await asyncio.wait_for(
+                self.control_point.on_self_task(request),
+                timeout=self.engine_client.callback_timeout_seconds,
+            )
+        else:
+            async def prepare_and_dispatch() -> SendMessageResult:
+                content = await self.control_point.on_task(request)
+                if not isinstance(content, MessageContent):
+                    raise TypeError("on_task must return MessageContent")
+                return await self.engine_client.dispatch(
+                    request, content, self.control_point
+                )
+
+            sent = await asyncio.wait_for(
+                prepare_and_dispatch(),
+                timeout=self.engine_client.callback_timeout_seconds,
+            )
+            result = self._protocol_result(sent)
+        if not isinstance(result, TaskResult):
+            raise TypeError("on_self_task must return TaskResult")
+        return result
+
+    async def _compensate(self) -> None:
+        """Undo completed steps that declare compensation, newest first, best-effort."""
+        for step_name in reversed(self._compensable_steps):
+            index = self.context_builder.find_step_index(step_name)
+            step = self.workflow.steps[index]
+            if not step.compensation:
+                continue
+            self._emit_event(EventType.COMPENSATION_START, {
+                "step": step.name, "tasks": len(step.compensation),
+            })
+            # The compensation request carries what the step did: its own task results.
+            workflow_input = WorkflowInput(
+                self.context_builder.runtime_intent,
+                (UpstreamStepResult(step.name, tuple(self.step_execution_results.get(step.name, ()))),),
+            )
+            records = await asyncio.gather(*(
+                self._compensate_single(step, task, position, workflow_input)
+                for position, task in enumerate(step.compensation)
+            ))
+            self.compensation_records.extend(records)
+            self._emit_event(EventType.COMPENSATION_COMPLETE, {
+                "step": step.name,
+                "success": all(record["status"] == TaskStatus.SUCCESS.value for record in records),
+            })
+
+    async def _compensate_single(
+        self, step: WorkflowStep, task: Task, position: int, workflow_input: WorkflowInput,
+    ) -> Dict[str, Any]:
+        task_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL, f"{self.execution_id}:{step.name}:compensate:{position}",
+        ))
+        try:
+            request = TaskRequest(
+                execution_id=self.execution_id,
+                task_id=task_id,
+                input=task.input or BusinessInput.from_text(task.description),
+                agent_name=task.agent,
+                skill=task.skill,
+                instruction=task.description,
+                language=self.lang,
+                step_name=step.name,
+                workflow_input=workflow_input,
+                phase=TaskPhase.COMPENSATE,
+            )
+            result = await self._run_request(step, request)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            result = failure_to_task_result(exc, map_protocol_failure=self._client_failure_mapper)
+        record = {
+            "step": step.name, "compensation_index": position, "task": task.description,
+            "agent": task.agent, "task_id": task_id,
+            "status": (TaskStatus.SUCCESS if result.success else TaskStatus.FAILED).value,
+            "outputs": result.outputs, "error": result.error or "",
+            "error_code": result.error_code or "", "error_details": result.error_details,
+        }
+        self._emit_event(EventType.COMPENSATION_TASK, dict(record))
+        return record
 
     def _report_cancelled(self, step: WorkflowStep, task: Task, index: int, request) -> None:
         """End a started task that was cancelled, with the engine's cancellation failure."""

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Steps can declare `approval`. The engine calls the new `ControlPoint.on_approval(ApprovalRequest)`
+  before sending any subtask of a gated step and sends the step only after an `ApprovalDecision`
+  approval. Rejection, timeout, callback errors, and a missing handler fail the step closed with
+  `workflow.approval_*` codes. Decisions are recorded in `ExecutionResult.approvals` and reported
+  as `approval_request` and `approval_resolved` events.
+- Steps can declare `compensation` tasks. When a run fails, completed and partly completed steps are
+  compensated newest first through `on_task` or `on_self_task` with `TaskRequest.phase` set to
+  `TaskPhase.COMPENSATE`. Compensation is best effort and never replaces the original error; results
+  are in `ExecutionResult.compensations` and `compensation_failed`, with `compensation_*` events.
+
 - `WorkflowExecutionClient` documents the client accepted by the executor and runner. Custom
   clients can provide `map_task_failure()` for safe protocol diagnostics in execution history.
 - `workflow_engine.client.map_task_failure` exposes A2A error mapping without a client instance.

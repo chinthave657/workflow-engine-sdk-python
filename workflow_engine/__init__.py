@@ -51,7 +51,8 @@ Quick start:
 
 from workflow_engine.core import (
     Workflow, WorkflowStep, Task, JumpCondition,
-    StepType, TaskStatus, ExecutionResult,
+    StepType, TaskStatus, TaskPhase, ExecutionResult,
+    ApprovalPolicy, ApprovalRequest, ApprovalDecision,
     BusinessFailure, BusinessInput, MessageContent, ReceivedArtifact,
     ReceivedMessage, A2AStreamEvent, SendMessageResult, TaskRequest, TaskResult,
     TaskExecutionResult, UpstreamStepResult, WorkflowInput, RouteRequest,
@@ -82,7 +83,8 @@ __all__ = [
     "ExecutionReporter",
     # Core
     "Workflow", "WorkflowStep", "Task", "JumpCondition",
-    "StepType", "TaskStatus", "ExecutionResult",
+    "StepType", "TaskStatus", "TaskPhase", "ExecutionResult",
+    "ApprovalPolicy", "ApprovalRequest", "ApprovalDecision",
     "BusinessFailure", "BusinessInput", "MessageContent", "ReceivedArtifact",
     "ReceivedMessage", "A2AStreamEvent", "SendMessageResult", "TaskRequest", "TaskResult",
     "TaskExecutionResult", "UpstreamStepResult", "WorkflowInput", "RouteRequest",
